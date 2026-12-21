@@ -1,23 +1,24 @@
 # AGENTS.md — ToolLyrics (LyricSync Studio)
 
 ## Overview
-All-in-one local **20ms Word-Level Lyric Sync + Multi-Song Mashup + GPU Showcase Video Studio** (Python + FastAPI + PyTorch CUDA/CPU + FFmpeg, 0 API keys required).
+Local **20ms Word-Level Lyric Forced Alignment, Multi-Song Mashup Filter & Dual-Vocal Overlap Studio** (Python + FastAPI + PyTorch CUDA/CPU + FFmpeg, 0 API keys required).
 
 ## Key Entry Points
-- `app.py` — LyricSync Studio web server (`http://127.0.0.1:8088`) & CLI (`--cli`).
-- `tools/showcase_studio.py` — Showcase Video Studio web server (`http://127.0.0.1:8766`).
-- `tools/polish_showcase.py` — Audio-reactive 4-style × 6+ theme video renderer (CLI + API engine).
-- `tools/video_accel.py` & `tools/gpu_compositor.py` — Multi-vendor hardware detector (`CUDA`, `NVENC`, `AMF`, `QSV`, `VideoToolbox`, `x264`) and PyTorch CUDA 3D/glow compositor.
-- `core/` — `hardware.py`, `audio.py`, `lyric_lookup.py`, `smart_mix.py`, `aligner.py`, `verifier.py`, `pipeline.py`.
+- `app.py` — LyricSync Studio Web UI (`http://127.0.0.1:8088`) & CLI (`--cli`).
+- `core/hardware.py` — Auto-detects NVIDIA CUDA GPU / multi-core CPU.
+- `core/audio.py` — FFmpeg audio decoding & Demucs (`htdemucs`) vocal isolation.
+- `core/lyric_lookup.py` — 3-layer zero-API-key audio-only recovery (`ShazamIO` + `LRCLIB` + multi-window Smith-Waterman).
+- `core/smart_mix.py` — Unlimited multi-song remix/mashup lyric extractor & unsung-lyric trimmer.
+- `core/aligner.py` — Wav2Vec2 CTC 20ms forced aligner + Vietnamese singing Whisper (`vi-lyrics-large-v2-ct2`).
+- `core/verifier.py` — 6-check verification gate with per-track monotonicity for dual-track (`track: 1` / `track: 2`).
+- `core/pipeline.py` — End-to-end orchestration & cached ~0.4s GPU re-alignment.
 
 ## Run & Verify Commands
-- Install deps: `0_Cai_Dat.bat` (or `pip install -r requirements.txt` + PyTorch).
-- Launch LyricSync UI: `.venv\Scripts\python.exe app.py`
+- Install deps: `0_Cai_Dat.bat` (or `pip install torch torchaudio` + `pip install -r requirements.txt`).
+- Launch Web UI: `.venv\Scripts\python.exe app.py`
 - CLI sync test: `.venv\Scripts\python.exe app.py --cli <audio> [--lyrics <txt|lrc>]`
-- Launch Showcase UI: `.venv\Scripts\python.exe tools\showcase_studio.py`
-- Hardware probe check: `.venv\Scripts\python.exe -c "import sys; sys.path.insert(0,'tools'); from video_accel import detect_video_hardware; print(detect_video_hardware())"`
 
 ## Boundaries
-- Never commit `.venv/`, `outputs/`, `Music/`, audio/video binaries, or model caches.
-- Keep `static/` and `tools/showcase_ui/` framework-free vanilla HTML/CSS/JS with OKLCH tokens from `DESIGN.md`.
-- Preserve per-track monotonicity for dual-track (`track: 1` / `track: 2`, `||`) overlap lyrics across `smart_mix.py`, `aligner.py`, and `verifier.py`.
+- Never commit `.venv/`, `outputs/`, `Music/`, audio binaries, or model caches.
+- Keep `static/` framework-free vanilla HTML/CSS/JS aligned with OKLCH tokens in `DESIGN.md`.
+- Preserve per-track monotonicity for dual-track (`||` / `[v2]`) overlap lyrics across `smart_mix.py`, `aligner.py`, and `verifier.py`.
