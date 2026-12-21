@@ -8,6 +8,7 @@
 [![PyTorch CUDA](https://img.shields.io/badge/Hardware-Auto%20GPU%20CUDA%20%2F%20CPU-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Alignment Precision](https://img.shields.io/badge/Precision-Wav2Vec2%20CTC%2020ms-F59E0B)](#-verified-benchmarks)
 [![Zero API Keys](https://img.shields.io/badge/API%20Keys-0%20Required%20(100%25%20Local)-10B981)](#-core-capabilities)
+[![Demo Video](https://img.shields.io/badge/Demo-Watch%20on%20YouTube-FF0000?logo=youtube&logoColor=white)](https://youtu.be/pGL_P1N9M38)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6366F1)](LICENSE)
 
 *Drop in any song, remix, or multi-track mashup (with or without lyrics) — get verified 20ms word-by-word timestamps (`word_sync.json` & enhanced `.lrc`) locally on your own hardware.*
@@ -20,12 +21,15 @@
 
 ## 🎬 Demo Video
 
-> **[Watch Full Demo on YouTube *(Link Updating Soon)*](#)**
->
-> *Live demonstration: Audio-only mashup lyric recovery, unlimited multi-song Smart-Mix filtering, dual-track overlapping vocals (`||`), automated 6-check verification, and 0.4s GPU live re-alignment.*
-
 <div align="center">
-  <img src="assets/lyricsync_ui.jpg" alt="LyricSync Studio — Real-Time 20ms Word-Level Sync & Verification Interface" width="880" />
+  <a href="https://youtu.be/pGL_P1N9M38" target="_blank" rel="noopener noreferrer">
+    <img src="assets/lyricsync_ui.jpg" alt="Watch LyricSync Studio Demo on YouTube" width="880" />
+  </a>
+  <br /><br />
+  <a href="https://youtu.be/pGL_P1N9M38" target="_blank" rel="noopener noreferrer">
+    <img src="https://img.shields.io/badge/%E2%96%B6%20Watch%20Full%20Demo%20on%20YouTube-youtu.be%2FpGL__P1N9M38-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch Full Demo on YouTube" />
+  </a>
+  <p><em>Live test: 20ms word-level CTC alignment, mashup lyric sync, interactive verification &amp; real-time playback.</em></p>
 </div>
 
 ---
