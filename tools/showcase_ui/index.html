@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Showcase Studio — Làm đẹp video 1-Click</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@500;600;700&family=JetBrains+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/ui/styles.css?v=1.2.0" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2.5" y="4.5" width="19" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M9.5 9.2L15.2 12L9.5 14.8V9.2Z" fill="currentColor"/>
+      </svg>
+      <span class="brand-name">Showcase Studio</span>
+      <span class="hw-pill mono" id="hwBadge" hidden></span>
+    </div>
+    <div class="topbar-meta" id="videoMetaBadge" hidden>
+      <span id="metaFileName" class="meta-file"></span>
+      <span class="meta-sep">·</span>
+      <span id="metaSpecs" class="mono"></span>
+      <button type="button" class="btn-ghost btn-sm" id="changeVideoBtn">Đổi video</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Cột trái: Màn hình 16:9 Xem trước trực tiếp / Phát kết quả -->
+    <section class="stage-pane" aria-label="Khung xem trước video">
+      <div class="stage-frame" id="stageFrame">
+        <!-- Trạng thái 1: Chưa chọn video -->
+        <label class="dropzone" id="dropzone" for="videoInput">
+          <input id="videoInput" type="file" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,video/*" hidden />
+          <svg class="drop-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M4 15.5V18C4 19.1 4.9 20 6 20H18C19.1 20 20 19.1 20 18V15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span class="drop-title">Kéo thả video vào đây hoặc bấm để chọn</span>
+          <span class="drop-sub">Hỗ trợ MP4, MOV, MKV, WEBM · Tự cắt viền đen &amp; đồng bộ nhịp nhạc</span>
+        </label>
+
+        <!-- Trạng thái 2: Xem trước khung hình thật & Video chuyển động 4s -->
+        <div class="preview-wrap" id="previewWrap" hidden>
+          <img id="previewImg" alt="Ảnh xem trước video sau khi chỉnh" />
+          <video id="previewVideo" controls loop playsinline hidden></video>
+          <div class="preview-badge" id="previewVideoBadge" hidden>Xem trước chuyển động · 480p</div>
+          <button type="button" class="preview-play-fab" id="previewPlayFab">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.2-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z"/></svg>
+            <span>Xem trước video (4s)</span>
+          </button>
+          <div class="preview-busy" id="previewBusy" hidden>Đang cập nhật xem trước...</div>
+        </div>
+
+        <!-- Trạng thái 3: Trình phát video đã xuất xong -->
+        <div class="result-wrap" id="resultWrap" hidden>
+          <video id="resultVideo" controls playsinline preload="metadata"></video>
+        </div>
+      </div>
+
+      <!-- Thanh tua thời điểm + nút xem trước video chuyển động -->
+      <div class="scrubber-bar" id="scrubberBar" hidden>
+        <label class="scrubber-label" for="timeSlider">Từ giây</label>
+        <input id="timeSlider" type="range" min="0" max="10" step="0.1" value="2" />
+        <span class="mono scrubber-time" id="timeReadout">00:02.0 / 00:10.0</span>
+        <button type="button" class="btn-secondary btn-sm" id="previewVideoBtn">▶ Xem trước video (4s)</button>
+      </div>
+
+      <!-- Thanh thao tác khi đã xuất xong -->
+      <div class="result-actions" id="resultActions" hidden>
+        <div class="result-info">
+          <span class="status-pill">Xuất thành công</span>
+          <span id="resultFileLabel" class="mono result-file"></span>
+        </div>
+        <div class="result-btns">
+          <button type="button" class="btn-ghost" id="backToEditBtn">Chỉnh bản khác</button>
+          <button type="button" class="btn-secondary" id="openFolderBtn">Mở thư mục lưu</button>
+          <a class="btn-primary" id="downloadBtn" href="#" download>Tải video (.mp4)</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cột phải: Bảng chọn Phong cách + Màu sắc + Nút Xuất -->
+    <aside class="control-rail" aria-label="Tùy chỉnh phong cách và màu sắc">
+      <div class="control-section">
+        <div class="section-head">
+          <h2>1. Phong cách</h2>
+        </div>
+        <div class="style-grid" id="styleGrid" role="radiogroup" aria-label="Chọn phong cách"></div>
+      </div>
+
+      <div class="control-section">
+        <div class="section-head">
+          <h2>2. Màu sắc</h2>
+        </div>
+        <div class="theme-grid" id="themeGrid" role="radiogroup" aria-label="Chọn bảng màu"></div>
+
+        <div class="custom-color-box" id="customColorBox" hidden>
+          <label class="color-field">
+            <span>Màu chính</span>
+            <input type="color" id="colorPrimary" value="#38bdf8" />
+          </label>
+          <label class="color-field">
+            <span>Màu phụ</span>
+            <input type="color" id="colorSecondary" value="#ec4899" />
+          </label>
+        </div>
+      </div>
+
+      <div class="control-section">
+        <div class="section-head">
+          <h2>3. Xuất video</h2>
+        </div>
+        <div class="export-opts">
+          <div class="seg-group" role="radiogroup" aria-label="Tốc độ khung hình">
+            <button type="button" class="seg-btn" data-fps="30" aria-pressed="false">30 FPS (Nhanh)</button>
+            <button type="button" class="seg-btn" data-fps="60" aria-pressed="true">60 FPS (Mượt)</button>
+          </div>
+          <div class="seg-group" role="radiogroup" aria-label="Độ phân giải">
+            <button type="button" class="seg-btn" data-res="720" aria-pressed="false">720p</button>
+            <button type="button" class="seg-btn" data-res="1080" aria-pressed="true">1080p HD</button>
+          </div>
+        </div>
+
+        <div class="progress-panel" id="progressPanel" hidden>
+          <div class="progress-row">
+            <span id="progressText">Đang xử lý...</span>
+            <span class="mono" id="progressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <p class="error-banner" id="errorBanner" hidden role="alert"></p>
+
+        <button type="button" class="btn-primary btn-export" id="exportBtn" disabled>
+          Xuất Video (.mp4)
+        </button>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/ui/app.js?v=1.2.0"></script>
+</body>
+</html>

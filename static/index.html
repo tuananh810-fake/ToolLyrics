@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LyricSync Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.3.0" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 14v-4M8 18V6M12 20V4M16 16V8M20 13v-2" />
+      </svg>
+      <span class="brand-name">LyricSync</span>
+    </div>
+    <div id="hwBadge" class="hw-pill" title="Đang kiểm tra phần cứng...">
+      <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="6" y="6" width="12" height="12" rx="2" />
+        <path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4" />
+      </svg>
+      <span id="hwText">Đang nhận diện máy...</span>
+    </div>
+  </header>
+
+  <main class="console">
+    <!-- CỘT TRÁI: 2 INPUT TỐI GIẢN -->
+    <section class="rail" aria-label="Đầu vào đồng bộ">
+      <div class="field-group">
+        <label class="field-label" for="audioInput">
+          <span>File nhạc</span>
+          <span class="req">Bắt buộc</span>
+        </label>
+        <div id="audioDrop" class="dropzone" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả file nhạc">
+          <input id="audioInput" type="file" accept=".mp3,.m4a,.mp4,.wav,.flac,.ogg,.webm,audio/*,video/mp4" hidden />
+          <svg class="ico drop-ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 18V6l11-2v12" />
+            <circle cx="6" cy="18" r="3" />
+            <circle cx="17" cy="16" r="3" />
+          </svg>
+          <div class="drop-copy">
+            <span id="audioName" class="drop-primary">Chọn hoặc thả file nhạc</span>
+            <span id="audioMeta" class="drop-sub">MP3, M4A, MP4, WAV, FLAC</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="field-group field-grow">
+        <div class="field-label-row">
+          <label class="field-label" for="lyricsArea">Lời bài hát</label>
+          <div class="lyric-actions">
+            <span id="modePill" class="mode-tag">Chỉ có nhạc · Tự nghe</span>
+            <button type="button" id="btnLoadLyricFile" class="btn-text" title="Có thể chọn nhiều file .txt/.lrc cùng lúc cho bản mashup">Nạp .txt / .lrc</button>
+            <input id="lyricFileInput" type="file" accept=".txt,.lrc,text/plain" multiple hidden />
+          </div>
+        </div>
+
+        <div id="lyricModeRow" class="lyric-mode-row" hidden>
+          <div class="seg-group" role="radiogroup" aria-label="Chế độ khớp lời">
+            <button type="button" class="seg-btn active" data-lmode="auto" aria-pressed="true">Tự động</button>
+            <button type="button" class="seg-btn" data-lmode="smart_mix" aria-pressed="false">Remix / Mashup</button>
+          </div>
+          <button type="button" id="btnAddSongSplit" class="btn-text btn-split" title="Chèn dấu ngăn cách để thêm bài tiếp theo (không giới hạn số bài)">+ Thêm bài</button>
+        </div>
+
+        <textarea
+          id="lyricsArea"
+          class="lyric-input"
+          spellcheck="false"
+          placeholder="Dán lời 1 bài (hoặc nhiều bài cho bản remix/mashup, có thể chọn nhiều file .txt/.lrc), hay bỏ trống để hệ thống tự tìm &amp; nghe..."
+        ></textarea>
+      </div>
+
+      <div id="formError" class="inline-error" role="alert" hidden></div>
+
+      <button type="button" id="btnSync" class="btn-primary" disabled>
+        <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true">
+          <polygon points="6 4 20 12 6 20 6 4" />
+        </svg>
+        <span id="btnSyncLabel">Tạo lời từng từ</span>
+      </button>
+
+      <div id="progressWrap" class="progress-panel" hidden>
+        <div class="progress-head">
+          <span id="progressMsg" class="progress-msg">Đang chuẩn bị...</span>
+          <span id="progressPct" class="mono">0%</span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="progressBar" class="progress-fill"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CỘT PHẢI: VERIFICATION & XUẤT FILE -->
+    <section class="stage" aria-label="Kiểm định và xuất file">
+      <!-- Trạng thái rỗng -->
+      <div id="emptyState" class="empty-stage">
+        <svg class="ico empty-ico" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M3 12h3l2.5-7 3.5 14 2.5-7H21" />
+        </svg>
+        <h1 class="empty-title">Sẵn sàng đồng bộ từng từ</h1>
+        <p class="empty-desc">
+          Chọn file nhạc ở cột trái. Có thể dán lời để khóa chuẩn 20ms, hoặc để trống để tự trích lời từ nhạc.
+          Mọi file đều đi qua kiểm định 6 tiêu chí trước khi tải xuống.
+        </p>
+      </div>
+
+      <!-- Kết quả & Verification -->
+      <div id="resultStage" class="result-stage" hidden>
+        <!-- Thanh tổng quan Verification + Nút Xuất -->
+        <div class="verify-bar">
+          <div class="verify-lead">
+            <span id="verifyBadge" class="status-badge">ĐẠT</span>
+            <div class="verify-copy">
+              <div class="verify-title-row">
+                <h2 id="songHeading" class="song-title">—</h2>
+                <span id="verifyScore" class="score-num mono">0/100</span>
+              </div>
+              <p id="verifySummary" class="verify-summary"></p>
+            </div>
+          </div>
+
+          <div class="export-actions">
+            <button type="button" id="btnDownloadJson" class="btn-primary btn-export">
+              <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16" />
+              </svg>
+              <span>Tải word_sync.json</span>
+            </button>
+            <button type="button" id="btnDownloadLrc" class="btn-secondary">Tải .lrc</button>
+            <button type="button" id="btnCopyJson" class="btn-secondary">Sao chép JSON</button>
+          </div>
+        </div>
+
+        <!-- 6 tiêu chí Verification -->
+        <div id="checksGrid" class="checks-strip" aria-label="Chi tiết kiểm định"></div>
+
+        <!-- Trình nghe kiểm tra sóng âm + từ đang phát (hỗ trợ hiện ĐỒNG THỜI 2 lời chồng nhau) -->
+        <div class="audition-zone">
+          <div class="live-readout">
+            <div class="live-lane">
+              <div class="live-lane-head">
+                <span id="liveWord" class="live-word">—</span>
+                <span id="liveTrack1Tag" class="track-pill track-1" hidden>LỚP 1</span>
+              </div>
+              <div id="liveLine" class="live-line"></div>
+            </div>
+            <div id="liveTrack2" class="live-lane live-lane-2" hidden>
+              <div class="live-lane-head">
+                <span id="liveWord2" class="live-word live-word-2">—</span>
+                <span id="liveTrack2Tag" class="track-pill track-2">CHỒNG LỜI · LỚP 2</span>
+              </div>
+              <div id="liveLine2" class="live-line"></div>
+            </div>
+          </div>
+
+          <canvas id="waveCanvas" class="wave-canvas" width="960" height="68" aria-label="Sóng âm bài hát"></canvas>
+
+          <div class="transport">
+            <div class="transport-left">
+              <button type="button" id="btnPlay" class="btn-secondary btn-play">
+                <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4" />
+                </svg>
+                <span id="playLabel">Phát</span>
+              </button>
+              <span id="timecode" class="timecode mono">00:00.00 / 00:00.00</span>
+              <select id="speedSelect" class="speed-select" aria-label="Tốc độ phát">
+                <option value="0.75">0.75x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.25">1.25x</option>
+              </select>
+            </div>
+
+            <div class="transport-right">
+              <label class="offset-label" for="offsetSlider">
+                <span>Bù lệch</span>
+                <span id="offsetReadout" class="mono">0 ms</span>
+              </label>
+              <input id="offsetSlider" type="range" min="-250" max="250" step="5" value="0" />
+              <button type="button" id="btnApplyOffset" class="btn-secondary btn-sm" hidden>Lưu &amp; kiểm định lại</button>
+            </div>
+          </div>
+
+          <audio id="audioPlayer" preload="metadata"></audio>
+        </div>
+
+        <!-- Thanh lọc nhanh từ cần kiểm tra + Nút sửa trực tiếp toàn bộ lời -->
+        <div class="ribbon-header">
+          <span class="ribbon-hint">Bấm 1 lần để nghe · Bấm đúp sửa 1 từ · hoặc sửa cả bài rồi căn lại 20ms</span>
+          <div class="ribbon-controls">
+            <button type="button" id="btnToggleBulkEdit" class="btn-secondary btn-sm">
+              <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+              <span id="bulkEditBtnLabel">Sửa lời trực tiếp</span>
+            </button>
+            <label class="filter-toggle">
+              <input id="chkFlaggedOnly" type="checkbox" />
+              <span id="flaggedToggleLabel">Chỉ xem từ cần lưu ý (0)</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Khung sửa toàn bộ lời trực tiếp & Căn lại CTC 20ms (~2-3s) -->
+        <div id="bulkEditPanel" class="bulk-edit-panel" hidden>
+          <div class="bulk-edit-head">
+            <span class="bulk-edit-title">Sửa trực tiếp lời bài hát (mỗi câu 1 dòng · dùng <code>||</code> để viết 2 câu hát chồng nhau cùng lúc)</span>
+            <span id="bulkEditStats" class="mono bulk-edit-stats">0 dòng · 0 từ</span>
+          </div>
+          <textarea
+            id="bulkLyricsArea"
+            class="bulk-lyric-textarea"
+            spellcheck="false"
+            rows="9"
+            placeholder="Mỗi câu một dòng..."
+          ></textarea>
+          <div id="bulkEditError" class="inline-error" role="alert" hidden></div>
+          <div class="bulk-edit-foot">
+            <button type="button" id="btnCancelBulkEdit" class="btn-secondary btn-sm">Hủy</button>
+            <button type="button" id="btnApplyBulkEdit" class="btn-primary btn-sm">
+              <span id="btnApplyBulkLabel">Lưu lời &amp; Căn lại 20ms</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Danh sách từng từ theo dòng -->
+        <div id="wordsRibbon" class="words-ribbon" aria-label="Danh sách lời từng từ"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Hộp thoại chỉnh sửa 1 từ -->
+  <dialog id="editDialog" class="edit-dialog">
+    <form id="editForm" method="dialog" class="edit-form">
+      <div class="dialog-head">
+        <h3 class="dialog-title">Chỉnh sửa từ</h3>
+        <button type="button" id="btnCloseDialog" class="btn-icon" aria-label="Đóng">
+          <svg class="ico ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+        </button>
+      </div>
+      <div class="dialog-body">
+        <label class="field-label" for="editWordText">Nội dung từ</label>
+        <input id="editWordText" type="text" class="text-input" required />
+        <div class="dialog-row">
+          <div>
+            <label class="field-label" for="editWordStart">Bắt đầu (giây)</label>
+            <input id="editWordStart" type="number" step="0.01" min="0" class="text-input mono" required />
+          </div>
+          <div>
+            <label class="field-label" for="editWordEnd">Kết thúc (giây)</label>
+            <input id="editWordEnd" type="number" step="0.01" min="0" class="text-input mono" required />
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" id="btnCancelEdit" class="btn-secondary">Hủy</button>
+        <button type="submit" class="btn-primary">Lưu &amp; kiểm định lại</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js?v=2.3.0"></script>
+</body>
+</html>

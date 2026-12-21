@@ -1,5 +1,12 @@
-# For NVIDIA GPU acceleration on this machine:
-# python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-stable-ts>=2.19.1
-imageio-ffmpeg>=0.6.0
-Flask>=3.1.2
+numpy>=1.24.0
+Pillow>=10.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+transformers>=4.41.0
+accelerate>=0.30.0
+faster-whisper>=1.0.3
+demucs>=4.0.1
+soundfile>=0.12.1
+huggingface_hub>=0.23.0
+shazamio>=0.9.0

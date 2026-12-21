@@ -1,120 +1,327 @@
-from __future__ import annotations
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LyricSync Studio — Giao diện Web tối giản + CLI.
+Chỉ gồm 3 phần cốt lõi: Input nhạc + Input lời (tùy chọn) -> Verification -> Xuất file lời từng từ.
+"""
 
-import os
+import argparse
+import json
+import sys
+import threading
 import uuid
+import webbrowser
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from flask import Flask, flash, redirect, render_template, request, send_file, url_for
-from werkzeug.utils import secure_filename
+from core.aligner import build_lines_structure, format_word_lrc
+from core.audio import check_ffmpeg, read_wav_float32
+from core.hardware import detect_hardware
+from core.pipeline import build_word_sync_payload, realign_with_edited_lyrics, run_sync_pipeline
+from core.verifier import verify_alignment
 
-from high_precision_word_aligner import run_alignment
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+OUTPUTS_DIR = APP_DIR / "outputs"
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
-
-BASE_DIR = Path(__file__).resolve().parent
-JOBS_DIR = BASE_DIR / "jobs"
-UPLOADS_DIR = JOBS_DIR / "uploads"
-OUTPUTS_DIR = JOBS_DIR / "outputs"
-DEBUGS_DIR = JOBS_DIR / "debug"
-ALLOWED_AUDIO_EXTENSIONS = {".mp3"}
-ALLOWED_LRC_EXTENSIONS = {".lrc"}
-
-for directory in (UPLOADS_DIR, OUTPUTS_DIR, DEBUGS_DIR):
-    directory.mkdir(parents=True, exist_ok=True)
+JOBS: Dict[str, Dict[str, Any]] = {}
 
 
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024
-app.config["SECRET_KEY"] = os.environ.get("TOOLLYRIC_SECRET_KEY", "toollyric-dev-secret")
+def _safe_filename(name: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in " -_.") else "_" for ch in name).strip()
+    return cleaned or "lyric_sync"
 
 
-def has_allowed_extension(filename: str, allowed_extensions: set[str]) -> bool:
-    return Path(filename).suffix.lower() in allowed_extensions
+def create_app():
+    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+    from fastapi.staticfiles import StaticFiles
 
+    app = FastAPI(title="LyricSync Studio")
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-@app.get("/")
-def index():
-    return render_template("index.html")
+    @app.get("/", response_class=HTMLResponse)
+    def index():
+        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
+    @app.get("/api/hardware")
+    def get_hardware():
+        hw = detect_hardware()
+        return hw.to_dict()
 
-@app.post("/process")
-def process():
-    audio_file = request.files.get("audio")
-    lrc_file = request.files.get("lrc")
-    song = request.form.get("song", "").strip() or None
-    language = request.form.get("language", "").strip() or None
-    model_name = request.form.get("model", "large-v3").strip() or "large-v3"
+    @app.post("/api/sync")
+    async def start_sync(
+        audio: UploadFile = File(...),
+        lyrics_text: str = Form(""),
+        lyric_mode: str = Form("auto"),
+        lyrics_file: Optional[UploadFile] = File(None),
+    ):
+        raw_audio = await audio.read()
+        if not raw_audio:
+            raise HTTPException(status_code=400, detail="File nhạc bị rỗng.")
 
-    if audio_file is None or not audio_file.filename:
-        flash("Bạn cần chọn file MP3.", "error")
-        return redirect(url_for("index"))
-    if lrc_file is None or not lrc_file.filename:
-        flash("Bạn cần chọn file LRC.", "error")
-        return redirect(url_for("index"))
-    if not has_allowed_extension(audio_file.filename, ALLOWED_AUDIO_EXTENSIONS):
-        flash("File audio phải là .mp3.", "error")
-        return redirect(url_for("index"))
-    if not has_allowed_extension(lrc_file.filename, ALLOWED_LRC_EXTENSIONS):
-        flash("File lyric phải là .lrc.", "error")
-        return redirect(url_for("index"))
-    if model_name not in {"large-v3", "medium"}:
-        flash("Model không hợp lệ.", "error")
-        return redirect(url_for("index"))
+        combined_lyrics = (lyrics_text or "").strip()
+        if lyrics_file is not None and lyrics_file.filename:
+            raw_lrc = await lyrics_file.read()
+            if raw_lrc:
+                combined_lyrics = raw_lrc.decode("utf-8-sig", errors="replace").strip()
 
-    job_id = uuid.uuid4().hex[:12]
-    job_upload_dir = UPLOADS_DIR / job_id
-    job_output_dir = OUTPUTS_DIR / job_id
-    job_debug_dir = DEBUGS_DIR / job_id
-    job_upload_dir.mkdir(parents=True, exist_ok=True)
-    job_output_dir.mkdir(parents=True, exist_ok=True)
+        safe_lyric_mode = lyric_mode if lyric_mode in ("auto", "exact", "smart_mix") else "auto"
 
-    audio_name = secure_filename(audio_file.filename)
-    lrc_name = secure_filename(lrc_file.filename)
-    audio_path = job_upload_dir / audio_name
-    lrc_path = job_upload_dir / lrc_name
-    output_path = job_output_dir / "lyrics_pro.json"
+        orig_name = Path(audio.filename or "song.mp3").name
+        stem = _safe_filename(Path(orig_name).stem)
+        ext = Path(orig_name).suffix.lower() or ".mp3"
 
-    audio_file.save(audio_path)
-    lrc_file.save(lrc_path)
+        job_id = uuid.uuid4().hex[:10]
+        job_dir = OUTPUTS_DIR / f"{stem}_{job_id}"
+        job_dir.mkdir(parents=True, exist_ok=True)
+        media_path = job_dir / f"{stem}{ext}"
+        media_path.write_bytes(raw_audio)
 
-    try:
-        payload = run_alignment(
-            audio_path,
-            lrc_path,
-            output_path,
-            song=song,
-            model_name=model_name,
-            language=language,
-            debug_dir=job_debug_dir,
+        JOBS[job_id] = {
+            "state": "processing",
+            "progress": 0.04,
+            "message": "Đang khởi tạo tiến trình...",
+            "dir": str(job_dir),
+            "song": stem,
+            "result": None,
+        }
+
+        def worker():
+            try:
+                def on_prog(pct: float, msg: str) -> None:
+                    JOBS[job_id]["progress"] = round(pct, 4)
+                    JOBS[job_id]["message"] = msg
+
+                res = run_sync_pipeline(
+                    media_path=media_path,
+                    out_dir=job_dir,
+                    lyrics_text=combined_lyrics,
+                    model_key="vi",
+                    use_demucs=True,
+                    lead_offset_ms=-30.0,
+                    lyric_mode=safe_lyric_mode,
+                    progress_cb=on_prog,
+                )
+                JOBS[job_id]["result"] = res
+                JOBS[job_id]["state"] = "ready"
+                JOBS[job_id]["progress"] = 1.0
+            except Exception as exc:
+                JOBS[job_id]["state"] = "error"
+                JOBS[job_id]["message"] = str(exc)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"job_id": job_id}
+
+    @app.get("/api/status/{job_id}")
+    def job_status(job_id: str):
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiên xử lý.")
+        out: Dict[str, Any] = {
+            "state": job["state"],
+            "progress": job["progress"],
+            "message": job["message"],
+        }
+        if job["state"] == "ready" and job["result"]:
+            out["payload"] = job["result"]["payload"]
+            out["peaks"] = job["result"]["peaks"]
+            out["audio_url"] = f"/api/audio/{job_id}"
+        return JSONResponse(out)
+
+    @app.get("/api/audio/{job_id}")
+    def get_audio(job_id: str):
+        job = JOBS.get(job_id)
+        if not job or not job.get("result"):
+            raise HTTPException(status_code=404, detail="Chưa có file âm thanh nghe thử.")
+        p = Path(job["result"]["preview_audio"])
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="File âm thanh không tồn tại.")
+        mt = "audio/mp4" if p.suffix.lower() == ".m4a" else "audio/mpeg"
+        return FileResponse(str(p), media_type=mt)
+
+    @app.post("/api/reverify/{job_id}")
+    async def reverify_job(job_id: str, body: Dict[str, Any]):
+        """Chạy lại Verification ngay khi người dùng chỉnh offset hoặc sửa từ trước khi tải."""
+        job = JOBS.get(job_id)
+        if not job or not job.get("result"):
+            raise HTTPException(status_code=404, detail="Không tìm thấy kết quả để kiểm định lại.")
+
+        res = job["result"]
+        prev_payload = res["payload"]
+        words: List[Dict[str, Any]] = body.get("words") or prev_payload["words"]
+        offset_ms = float(body.get("offset_ms", 0.0))
+        duration = float(prev_payload["duration"])
+
+        adjusted: List[Dict[str, Any]] = []
+        shift = offset_ms / 1000.0
+        for w in words:
+            s = max(0.0, min(duration, float(w["start"]) + shift))
+            e = max(s + 0.04, min(duration, float(w["end"]) + shift))
+            entry: Dict[str, Any] = {
+                "id": int(w["id"]),
+                "line": int(w.get("line", 1)),
+                "track": int(w.get("track", 1)),
+                "text": str(w["text"]).strip(),
+                "start": round(s, 3),
+                "end": round(e, 3),
+                "confidence": round(float(w.get("confidence", 0.5)), 3),
+                "vocal_rms": round(float(w.get("vocal_rms", 0.5)), 3),
+            }
+            if w.get("source"):
+                entry["source"] = str(w["source"])
+            adjusted.append(entry)
+
+        vocal_samples = None
+        sr = 16000
+        vw = Path(res["vocals_wav"])
+        if vw.exists():
+            vocal_samples, sr, _ = read_wav_float32(vw)
+
+        verification = verify_alignment(adjusted, duration=duration, vocal_samples=vocal_samples, sr=sr)
+        hw = detect_hardware()
+        meta = dict(prev_payload.get("meta", {}))
+        meta["manual_offset_ms"] = offset_ms
+
+        new_payload = build_word_sync_payload(
+            song_name=prev_payload["song"],
+            duration=duration,
+            mode=prev_payload["mode"],
+            words=adjusted,
+            verification=verification,
+            hw=hw,
+            extra_meta=meta,
         )
-    except Exception as exc:
-        flash(f"Xử lý thất bại: {exc}", "error")
-        return redirect(url_for("index"))
 
-    total_lines = len(payload.get("data", []))
-    total_words = sum(len(line.get("words", [])) for line in payload.get("data", []))
-    return render_template(
-        "result.html",
-        song_title=payload.get("song", audio_path.stem),
-        job_id=job_id,
-        output_filename=output_path.name,
-        output_size_kb=max(1, round(output_path.stat().st_size / 1024)),
-        total_lines=total_lines,
-        total_words=total_words,
-        model_name=model_name,
+        json_path = Path(res["json_path"])
+        lrc_path = Path(res["lrc_path"])
+        json_path.write_text(json.dumps(new_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        lrc_path.write_text(format_word_lrc(new_payload["song"], adjusted), encoding="utf-8")
+        res["payload"] = new_payload
+        return JSONResponse({"payload": new_payload})
+
+    @app.post("/api/realign/{job_id}")
+    async def realign_job(job_id: str, body: Dict[str, Any]):
+        """Nhận lời người dùng sửa trực tiếp, căn lại CTC 20ms trên track giọng sạch & kiểm định lại (~2-3s)."""
+        job = JOBS.get(job_id)
+        if not job or not job.get("result"):
+            raise HTTPException(status_code=404, detail="Không tìm thấy phiên xử lý để căn lại lời.")
+
+        lyrics_text = str(body.get("lyrics_text") or "").strip()
+        if not lyrics_text:
+            raise HTTPException(status_code=400, detail="Lời bài hát không được để trống.")
+
+        res = job["result"]
+        prev_payload = res["payload"]
+        vocals_wav = Path(res["vocals_wav"])
+        if not vocals_wav.exists():
+            raise HTTPException(status_code=404, detail="Không tìm thấy file giọng hát đã tách để căn lại.")
+
+        try:
+            new_payload = realign_with_edited_lyrics(
+                vocals_wav=vocals_wav,
+                lyrics_text=lyrics_text,
+                song_name=prev_payload["song"],
+                duration=float(prev_payload["duration"]),
+                out_json=Path(res["json_path"]),
+                out_lrc=Path(res["lrc_path"]),
+                model_key="vi",
+                lead_offset_ms=float(prev_payload.get("meta", {}).get("lead_offset_ms", -30.0)),
+                prev_meta=prev_payload.get("meta", {}),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Lỗi khi căn lại lời: {exc}")
+
+        res["payload"] = new_payload
+        return JSONResponse({"payload": new_payload})
+
+    @app.get("/api/download/{job_id}")
+    def download_output(job_id: str, fmt: str = "json", force: bool = False):
+        job = JOBS.get(job_id)
+        if not job or not job.get("result"):
+            raise HTTPException(status_code=404, detail="Chưa có file kết quả.")
+
+        payload = job["result"]["payload"]
+        ver = payload.get("verification", {})
+        if ver.get("status") == "FAIL" and not force:
+            raise HTTPException(
+                status_code=409,
+                detail="File chưa đạt cổng kiểm định Verification. Hãy sửa hoặc xác nhận tải cưỡng bức.",
+            )
+
+        song = _safe_filename(payload["song"])
+        if fmt == "lrc":
+            p = Path(job["result"]["lrc_path"])
+            return FileResponse(str(p), media_type="text/plain; charset=utf-8", filename=f"{song}_word_sync.lrc")
+        p = Path(job["result"]["json_path"])
+        return FileResponse(str(p), media_type="application/json; charset=utf-8", filename=f"{song}_word_sync.json")
+
+    return app
+
+
+def run_cli(args: argparse.Namespace) -> None:
+    media = Path(args.cli).resolve()
+    lyrics_text = Path(args.lyrics).resolve().read_text(encoding="utf-8-sig") if args.lyrics else ""
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else (OUTPUTS_DIR / _safe_filename(media.stem))
+    res = run_sync_pipeline(
+        media_path=media,
+        out_dir=out_dir,
+        lyrics_text=lyrics_text,
+        model_key=args.model,
+        use_demucs=not args.no_demucs,
+        lyric_mode=args.lyric_mode,
+        progress_cb=lambda p, m: print(f"[{int(p*100):3d}%] {m}", flush=True),
     )
+    ver = res["payload"]["verification"]
+    print(f"\nVerification: {ver['status']} ({ver['score']}/100) — {ver['summary']}")
+    for chk in ver["checks"]:
+        print(f"  [{chk['status']:4s}] {chk['label']}: {chk['detail']}")
+    print(f"Output JSON: {res['json_path']}")
 
 
-@app.get("/download/<job_id>/<filename>")
-def download(job_id: str, filename: str):
-    safe_filename = secure_filename(filename)
-    file_path = OUTPUTS_DIR / job_id / safe_filename
-    if not file_path.is_file():
-        flash("Không tìm thấy file export.", "error")
-        return redirect(url_for("index"))
-    return send_file(file_path, as_attachment=True, download_name=safe_filename)
+def main() -> None:
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                try:
+                    stream.reconfigure(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+
+    parser = argparse.ArgumentParser(description="LyricSync Studio — Đồng bộ lời từng từ tối giản + Verification")
+    parser.add_argument("--cli", metavar="AUDIO_FILE", help="Chạy trực tiếp qua dòng lệnh thay vì mở Web UI")
+    parser.add_argument("--lyrics", help="File lời bài hát (.txt hoặc .lrc, bỏ trống = tự nghe lời)")
+    parser.add_argument("-o", "--output-dir", help="Thư mục lưu file kết quả")
+    parser.add_argument("--model", default="vi", choices=["vi", "mms"])
+    parser.add_argument("--lyric-mode", default="auto", choices=["auto", "exact", "smart_mix"])
+    parser.add_argument("--no-demucs", action="store_true")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+
+    check_ffmpeg()
+    if args.cli:
+        run_cli(args)
+        return
+
+    import uvicorn
+
+    hw = detect_hardware()
+    app = create_app()
+    url = f"http://{args.host}:{args.port}"
+    print("=" * 64)
+    print(f"  LyricSync Studio  |  {hw.device_label}  |  {url}")
+    print(f"  {hw.note}")
+    print("  Nhấn Ctrl + C để dừng.")
+    print("=" * 64)
+    if not args.no_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":
-    host = os.environ.get("TOOLLYRIC_HOST", "127.0.0.1")
-    port = int(os.environ.get("TOOLLYRIC_PORT", "5000"))
-    app.run(host=host, port=port, debug=False)
+    main()
