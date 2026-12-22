@@ -659,6 +659,12 @@
       if (line1) renderActiveLine(els.liveLine, line1, t1.word ? t1.word.id : null);
       else els.liveLine.innerHTML = "";
     }
+    if (found1 && (found1.end - found1.start) >= 0.25) {
+      const pct1 = Math.max(0, Math.min(100, ((adj - found1.start) / Math.max(0.05, found1.end - found1.start)) * 100));
+      els.liveWord.style.setProperty("--sustain-pct", `${pct1.toFixed(1)}%`);
+    } else {
+      els.liveWord.style.setProperty("--sustain-pct", "0%");
+    }
 
     // Hiển thị lớp 2 (CHỒNG LỜI) đồng thời ngay khi 2 bài hát đang chồng nhau!
     const hasT2 = Boolean(line2 || found2);
@@ -679,6 +685,12 @@
         els.liveTrack2.hidden = true;
         els.liveTrack1Tag.hidden = true;
       }
+    }
+    if (hasT2 && found2 && (found2.end - found2.start) >= 0.25) {
+      const pct2 = Math.max(0, Math.min(100, ((adj - found2.start) / Math.max(0.05, found2.end - found2.start)) * 100));
+      els.liveWord2.style.setProperty("--sustain-pct", `${pct2.toFixed(1)}%`);
+    } else {
+      els.liveWord2.style.setProperty("--sustain-pct", "0%");
     }
 
     if (!els.audio.paused) requestAnimationFrame(syncPlayhead);

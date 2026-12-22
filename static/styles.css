@@ -556,12 +556,26 @@ button:active:not(:disabled) { transform: translateY(1px); }
   flex-wrap: wrap;
 }
 .live-word {
+  position: relative;
+  display: inline-block;
   font-family: var(--font-display);
   font-size: 36px;
   font-weight: 700;
   line-height: 1.15;
+  padding-bottom: 4px;
   color: var(--accent);
   letter-spacing: -0.02em;
+}
+.live-word::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2.5px;
+  width: var(--sustain-pct, 0%);
+  border-radius: 2px;
+  background: currentColor;
+  opacity: 0.72;
 }
 .live-word-2 {
   font-size: 28px;
