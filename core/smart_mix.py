@@ -199,21 +199,29 @@ def _sw_match_user_ref(
     last_ln = ref_line_ids[r_end - 1]
     excerpt_lines = list(ref_lines[first_ln : last_ln + 1])
 
-    # Xử lý điểm cắt giữa câu của DJ (nối ngang từ giữa dòng hoặc cắt cụt cuối dòng)
-    first_ln_toks = excerpt_lines[0].split()
+    # Xử lý điểm cắt giữa câu của DJ (nối ngang từ giữa dòng hoặc cắt cụt cuối dòng),
+    # đồng thời giữ lại câu gốc đầy đủ để khôi phục nếu ngay trước/sau có từ ASR bị Whisper nghe lệch trong cùng hơi hát!
+    first_ln_full = excerpt_lines[0]
+    first_ln_toks = first_ln_full.split()
     first_ln_pos = sum(1 for k in range(r_start) if ref_line_ids[k] == first_ln)
+    head_trimmed = False
     if first_ln_pos >= 3 and first_ln_pos < len(first_ln_toks):
         trimmed = first_ln_toks[first_ln_pos:]
         if trimmed:
             trimmed[0] = trimmed[0][0].upper() + trimmed[0][1:]
             excerpt_lines[0] = " ".join(trimmed)
+            head_trimmed = True
     elif len(first_ln_toks) >= 4 and (len(first_ln_toks) - first_ln_pos) <= 1 and len(excerpt_lines) > 1:
         excerpt_lines.pop(0)
 
-    last_ln_toks = excerpt_lines[-1].split()
+    last_ln_full = excerpt_lines[-1]
+    last_ln_toks = last_ln_full.split()
     last_ln_used = sum(1 for k in range(r_start, r_end) if ref_line_ids[k] == last_ln)
-    if (len(last_ln_toks) - last_ln_used) >= 3 and last_ln_used >= 2:
+    last_ln_missing = len(last_ln_toks) - last_ln_used
+    tail_trimmed = False
+    if last_ln_missing >= 3 and last_ln_used >= 2:
         excerpt_lines[-1] = " ".join(last_ln_toks[:last_ln_used])
+        tail_trimmed = True
     elif len(last_ln_toks) >= 4 and last_ln_used <= 1 and len(excerpt_lines) > 1:
         excerpt_lines.pop()
 
@@ -225,6 +233,12 @@ def _sw_match_user_ref(
         "match_ratio": round(match_ratio, 3),
         "matched_offsets": sorted(matched_asr_offsets),
         "excerpt_lines": excerpt_lines,
+        "head_trimmed": head_trimmed,
+        "first_ln_full": first_ln_full,
+        "first_ln_pos": first_ln_pos,
+        "tail_trimmed": tail_trimmed,
+        "last_ln_full": last_ln_full,
+        "last_ln_missing": last_ln_missing,
     }
 
 
@@ -500,6 +514,34 @@ def extract_sung_mix_blocks(
 
         lo_b, hi_b = unrepaired[best_choice["range_idx"]]
         a0, a1 = best_choice["abs_start"], best_choice["abs_end"]
+        ex_lines = list(best_choice["excerpt_lines"])
+
+        # Nếu đầu dòng bị cắt vì Whisper nghe lệch vài từ mở đầu trong CÙNG hơi hát (liền mạch <= 0.9s),
+        # khôi phục trọn vẹn câu gốc và gom các từ ASR lệch đó vào chung đoạn thay vì cắt cụt câu!
+        if best_choice.get("head_trimmed") and a0 > lo_b:
+            max_back = min(a0 - lo_b, int(best_choice.get("first_ln_pos", 3)) + 2)
+            walk = a0
+            while walk > a0 - max_back:
+                gap_prev = float(flat_words[walk]["start"]) - float(flat_words[walk - 1]["end"])
+                if gap_prev > 0.95:
+                    break
+                walk -= 1
+            if (a0 - walk) >= 2:
+                ex_lines[0] = best_choice["first_ln_full"]
+                a0 = walk
+
+        # Tương tự ở cuối dòng: nếu ngay sau a1 còn từ ASR liên tục (<= 0.95s) chưa khớp, khôi phục đủ đuôi câu!
+        if best_choice.get("tail_trimmed") and a1 < hi_b:
+            max_fwd = min(hi_b - a1, int(best_choice.get("last_ln_missing", 3)) + 2)
+            walk = a1
+            while walk < a1 + max_fwd:
+                gap_nxt = float(flat_words[walk]["start"]) - float(flat_words[walk - 1]["end"])
+                if gap_nxt > 0.95:
+                    break
+                walk += 1
+            if (walk - a1) >= 2:
+                ex_lines[-1] = best_choice["last_ln_full"]
+                a1 = walk
 
         # Căn ranh giới vào câu ASR gần nhất nếu chỉ chênh <= 2 từ để tránh rơi từ thừa ở mép nối
         s_first = word_seg_idx[a0]
@@ -510,7 +552,7 @@ def extract_sung_mix_blocks(
             a1 = seg_bounds[s_last][1]
 
         replacements.append((
-            a0, a1, best_choice["excerpt_lines"], best_choice["track_label"],
+            a0, a1, ex_lines, best_choice["track_label"],
             float(best_choice["avg_score"]), best_choice["abs_matched"],
         ))
         new_unr: List[Tuple[int, int]] = []

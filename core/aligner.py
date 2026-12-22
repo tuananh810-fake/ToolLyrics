@@ -440,7 +440,7 @@ def transcribe_audio_only(
         model_label = "small"
         model = WhisperModel("small", device="cpu", compute_type="int8", cpu_threads=hw.cpu_threads)
 
-    audio_samples, _, _ = read_wav_float32(wav_path)
+    audio_samples, sr_w, wav_dur = read_wav_float32(wav_path)
     lang_arg = None if language == "auto" else language
 
     _HALLUCINATION_MARKERS = (
@@ -448,24 +448,65 @@ def transcribe_audio_only(
         "theo dõi kênh", "hãy subscribe", "cảm ơn các bạn đã theo dõi",
     )
 
-    def _run_whisper(use_vad: bool) -> Tuple[List[Dict[str, Any]], str]:
-        segments_gen, info = model.transcribe(
-            audio_samples,
-            language=lang_arg,
-            word_timestamps=True,
-            vad_filter=use_vad,
-            vad_parameters={"threshold": 0.28, "min_silence_duration_ms": 400} if use_vad else None,
-            condition_on_previous_text=False,
-            no_speech_threshold=0.55,
-            log_prob_threshold=-0.95,
-            compression_ratio_threshold=2.2,
-            repetition_penalty=1.12,
-            no_repeat_ngram_size=3,
-            beam_size=5,
-        )
+    def _detect_vocal_rms_regions() -> Tuple[Optional[List[Tuple[float, float]]], Optional[np.ndarray], float, float]:
+        """
+        Tách các vùng có giọng hát thật dựa theo năng lượng Vocal-RMS (thay cho Silero Speech VAD
+        vốn huấn luyện cho hội thoại nói và hay cắt mất các câu ngân dài ballad/cao trào).
+        Trả về None nếu file chưa tách giọng sạch (nền nhạc dày).
+        """
+        if len(audio_samples) < sr_w:
+            return None, None, 0.01, 0.0
+        rms, hop = compute_rms_envelope(audio_samples, sr=sr_w, hop_ms=10)
+        if len(rms) < 20:
+            return None, None, hop, 0.0
+        p95 = float(np.percentile(rms, 95))
+        p10 = float(np.percentile(rms, 10))
+        # Chỉ bật Vocal-RMS segmentation khi giọng đã sạch nền (Demucs vocals): p10 thấp so với p95
+        if p95 < 1e-4 or (p10 / p95) > 0.25:
+            return None, rms, hop, 0.0
+        thresh = max(p10 * 2.0, p95 * 0.055)
+        active = rms >= thresh
+        raw_regs: List[List[float]] = []
+        in_reg = False
+        s_i = 0
+        for idx_r, is_a in enumerate(active):
+            if is_a and not in_reg:
+                in_reg = True
+                s_i = idx_r
+            elif not is_a and in_reg:
+                in_reg = False
+                raw_regs.append([s_i * hop, idx_r * hop])
+        if in_reg:
+            raw_regs.append([s_i * hop, len(active) * hop])
+
+        merged: List[List[float]] = []
+        for rs, re_ in raw_regs:
+            if re_ - rs < 0.15:
+                continue
+            if merged and rs - merged[-1][1] < 1.5:
+                merged[-1][1] = re_
+            else:
+                merged.append([rs, re_])
+
+        padded = [
+            (max(0.0, rs - 0.35), min(wav_dur, re_ + 0.35))
+            for rs, re_ in merged
+            if (re_ - rs) >= 0.30
+        ]
+        return (padded if padded else None), rms, hop, thresh
+
+    def _collect_segments(
+        segments_gen: Any,
+        time_offset: float,
+        w_id_start: int,
+        ln_no_start: int,
+        rms_env: Optional[np.ndarray] = None,
+        rms_hop: float = 0.01,
+        rms_thresh: float = 0.0,
+    ) -> Tuple[List[Dict[str, Any]], int, int]:
         segs_out: List[Dict[str, Any]] = []
-        w_id = 0
-        ln_no = 0
+        w_id = w_id_start
+        ln_no = ln_no_start
         for seg in segments_gen:
             low_txt = (seg.text or "").lower()
             if any(mk in low_txt for mk in _HALLUCINATION_MARKERS):
@@ -475,15 +516,23 @@ def transcribe_audio_only(
             if raw_words:
                 for w in raw_words:
                     txt = clean_display_word(w.word)
-                    if txt:
-                        w_id += 1
-                        seg_words.append({
-                            "id": w_id,
-                            "text": txt,
-                            "start": round(float(w.start), 3),
-                            "end": round(float(w.end), 3),
-                            "confidence": round(float(getattr(w, "probability", 0.6) or 0.6), 3),
-                        })
+                    if not txt:
+                        continue
+                    ws = round(time_offset + float(w.start), 3)
+                    we = round(time_offset + float(w.end), 3)
+                    if rms_env is not None and rms_thresh > 0.0:
+                        i0 = max(0, min(len(rms_env) - 1, int(ws / rms_hop)))
+                        i1 = max(i0 + 1, min(len(rms_env), int(we / rms_hop) + 1))
+                        if float(np.max(rms_env[i0:i1])) < rms_thresh * 0.65:
+                            continue
+                    w_id += 1
+                    seg_words.append({
+                        "id": w_id,
+                        "text": txt,
+                        "start": ws,
+                        "end": we,
+                        "confidence": round(float(getattr(w, "probability", 0.6) or 0.6), 3),
+                    })
             else:
                 toks = [clean_display_word(t) for t in seg.text.split()]
                 toks = [t for t in toks if t]
@@ -491,12 +540,14 @@ def transcribe_audio_only(
                     span = max(0.2, float(seg.end) - float(seg.start))
                     step = span / len(toks)
                     for k, t in enumerate(toks):
+                        ws = round(time_offset + float(seg.start) + k * step, 3)
+                        we = round(time_offset + float(seg.start) + (k + 0.9) * step, 3)
                         w_id += 1
                         seg_words.append({
                             "id": w_id,
                             "text": t,
-                            "start": round(float(seg.start) + k * step, 3),
-                            "end": round(float(seg.start) + (k + 0.9) * step, 3),
+                            "start": ws,
+                            "end": we,
                             "confidence": 0.5,
                         })
             if seg_words:
@@ -504,9 +555,59 @@ def transcribe_audio_only(
                 if split_segs:
                     ln_no = split_segs[-1]["line"]
                     segs_out.extend(split_segs)
+        return segs_out, w_id, ln_no
+
+    def _run_whisper(use_vad: bool) -> Tuple[List[Dict[str, Any]], str]:
+        segments_gen, info = model.transcribe(
+            audio_samples,
+            language=lang_arg,
+            word_timestamps=True,
+            vad_filter=use_vad,
+            vad_parameters={"threshold": 0.22, "min_silence_duration_ms": 500} if use_vad else None,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.55,
+            log_prob_threshold=-0.95,
+            compression_ratio_threshold=2.2,
+            repetition_penalty=1.12,
+            no_repeat_ngram_size=3,
+            beam_size=5,
+        )
+        segs_out, _, _ = _collect_segments(segments_gen, 0.0, 0, 0)
         return segs_out, getattr(info, "language", language)
 
-    segments_out, detected_lang = _run_whisper(use_vad=True)
+    # Ưu tiên tách vùng hát theo Vocal-RMS (không dùng Silero Speech VAD để tránh cắt mất đoạn ngân ballad!)
+    rms_regions, rms_env, rms_hop, rms_thresh = _detect_vocal_rms_regions()
+    segments_out: List[Dict[str, Any]] = []
+    detected_lang = language
+    if rms_regions:
+        w_cursor = 0
+        ln_cursor = 0
+        for rs, re_ in rms_regions:
+            clip = audio_samples[int(rs * sr_w) : int(re_ * sr_w)]
+            if len(clip) < int(0.25 * sr_w):
+                continue
+            segs_gen, info = model.transcribe(
+                clip,
+                language=lang_arg,
+                word_timestamps=True,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.55,
+                log_prob_threshold=-0.95,
+                compression_ratio_threshold=2.2,
+                repetition_penalty=1.12,
+                no_repeat_ngram_size=3,
+                beam_size=5,
+            )
+            detected_lang = getattr(info, "language", detected_lang)
+            part_segs, w_cursor, ln_cursor = _collect_segments(
+                segs_gen, rs, w_cursor, ln_cursor,
+                rms_env=rms_env, rms_hop=rms_hop, rms_thresh=rms_thresh,
+            )
+            segments_out.extend(part_segs)
+
+    if not segments_out:
+        segments_out, detected_lang = _run_whisper(use_vad=True)
     if not segments_out:
         log_cb("VAD lọc hết đoạn hát — chạy lại không dùng VAD...")
         segments_out, detected_lang = _run_whisper(use_vad=False)
