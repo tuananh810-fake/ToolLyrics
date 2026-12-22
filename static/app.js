@@ -10,6 +10,8 @@
     peaks: [],
     flaggedSet: new Set(),
     activeWordIds: new Set(),
+    lastRenderKey1: "",
+    lastRenderKey2: "",
     editingWordId: null,
     pendingOffsetMs: 0,
     lyricMode: "auto",
@@ -299,6 +301,9 @@
 
     renderWordsRibbon();
     drawWaveform(0);
+    state.lastRenderKey1 = "";
+    state.lastRenderKey2 = "";
+    state.activeWordIds = new Set();
     els.timecode.textContent = `00:00.00 / ${fmtTime(p.duration)}`;
     const firstT1 = (p.lines || []).find((l) => Number(l.track || 1) === 1);
     const firstT2 = firstT1
@@ -308,7 +313,7 @@
       : null;
     if (firstT1) {
       els.liveWord.textContent = firstT1.words[0]?.text || "—";
-      els.liveLine.textContent = firstT1.text;
+      renderActiveLine(els.liveLine, firstT1, null);
     }
     if (firstT2) {
       els.liveTrack2.hidden = false;
@@ -548,6 +553,63 @@
     }
   }
 
+  function resolveTrackPlayback(trackNo, adj) {
+    const isPrimary = trackNo === 1;
+    const lines = (state.payload?.lines || []).filter((l) =>
+      isPrimary ? Number(l.track || 1) === 1 : Number(l.track || 1) > 1
+    );
+    if (!lines.length) return { line: null, word: null, isActive: false };
+
+    // 1) Ưu tiên khớp chính xác từ đang hát trong [start, end]
+    for (const ln of lines) {
+      if (adj < ln.start - 0.02 || adj > ln.end + 0.02) continue;
+      for (const w of ln.words) {
+        if (adj >= w.start && adj <= w.end) {
+          return { line: ln, word: w, isActive: true };
+        }
+      }
+    }
+
+    // 2) Nếu nằm trong khoảng hở giữa 2 từ cùng 1 câu -> GIỮ TỪ GẦN NHẤT VỪA HÁT (không bao giờ nhảy ngược về từ đầu câu!)
+    for (const ln of lines) {
+      if (adj >= ln.start && adj <= ln.end) {
+        let held = ln.words[0] || null;
+        for (const w of ln.words) {
+          if (w.start <= adj) held = w;
+          else break;
+        }
+        return { line: ln, word: held, isActive: true };
+      }
+    }
+
+    // Lớp chồng lời 2 chỉ hiện khi thực sự nằm trong khung giờ đang hát chồng
+    if (!isPrimary) return { line: null, word: null, isActive: false };
+
+    // 3) Khoảng nghỉ giữa 2 câu trên lớp chính:
+    //    - Nếu mới hát xong <= 2.0s -> giữ câu vừa hát (chữ cuối) để tránh giật
+    //    - Nếu nghỉ nhạc dạo dài hơn -> hiện trước câu sắp vào (không tô đậm chữ) với biểu tượng ♪
+    let prevLn = null;
+    let nextLn = null;
+    for (const ln of lines) {
+      if (ln.end < adj) prevLn = ln;
+      else if (!nextLn && ln.start > adj) {
+        nextLn = ln;
+        break;
+      }
+    }
+    if (prevLn && adj - prevLn.end <= 2.0) {
+      const lastW = prevLn.words[prevLn.words.length - 1] || null;
+      return { line: prevLn, word: lastW, isActive: false };
+    }
+    if (nextLn) {
+      return { line: nextLn, word: null, isActive: false, isInstrumental: true };
+    }
+    if (prevLn) {
+      return { line: prevLn, word: null, isActive: false, isInstrumental: true };
+    }
+    return { line: null, word: null, isActive: false };
+  }
+
   function syncPlayhead() {
     if (!state.payload) return;
     const now = els.audio.currentTime || 0;
@@ -555,25 +617,12 @@
     els.timecode.textContent = `${fmtTime(now)} / ${fmtTime(state.payload.duration)}`;
     drawWaveform(now);
 
-    // Tìm ĐỒNG THỜI cả lớp giọng 1 lẫn lớp giọng 2 (khi 2 bài hát chồng lời lên nhau!)
-    let found1 = null;
-    let found2 = null;
-    for (const w of state.payload.words) {
-      if (adj >= w.start && adj <= w.end) {
-        const tr = Number(w.track || 1);
-        if (tr === 1 && !found1) found1 = w;
-        else if (tr > 1 && !found2) found2 = w;
-        if (found1 && found2) break;
-      }
-    }
-
-    // Nếu 2 dòng đang chồng thời gian tại `adj` (dù từ đang nằm giữa 2 âm tiết), vẫn giữ hiện cả 2 dòng!
-    const line1 = found1
-      ? state.payload.lines.find((l) => l.line === found1.line && Number(l.track || 1) === 1)
-      : state.payload.lines.find((l) => Number(l.track || 1) === 1 && adj >= l.start && adj <= l.end);
-    const line2 = found2
-      ? state.payload.lines.find((l) => l.line === found2.line && Number(l.track || 1) > 1)
-      : state.payload.lines.find((l) => Number(l.track || 1) > 1 && adj >= l.start && adj <= l.end);
+    const t1 = resolveTrackPlayback(1, adj);
+    const t2 = resolveTrackPlayback(2, adj);
+    const found1 = t1.isActive ? t1.word : null;
+    const found2 = t2.isActive ? t2.word : null;
+    const line1 = t1.line;
+    const line2 = t2.line;
 
     const newIds = new Set();
     if (found1) newIds.add(found1.id);
@@ -602,24 +651,34 @@
       state.activeWordIds = newIds;
     }
 
-    if (found1) {
-      els.liveWord.textContent = found1.text;
-    } else if (line1) {
-      els.liveWord.textContent = line1.words[0]?.text || "—";
+    const displayWord1 = t1.isInstrumental ? "♪" : (t1.word ? t1.word.text : "—");
+    const renderKey1 = `${line1 ? line1.line : "none"}:${t1.word ? t1.word.id : "none"}:${displayWord1}`;
+    if (renderKey1 !== state.lastRenderKey1) {
+      state.lastRenderKey1 = renderKey1;
+      els.liveWord.textContent = displayWord1;
+      if (line1) renderActiveLine(els.liveLine, line1, t1.word ? t1.word.id : null);
+      else els.liveLine.innerHTML = "";
     }
-    if (line1) renderActiveLine(els.liveLine, line1, found1 ? found1.id : null);
 
     // Hiển thị lớp 2 (CHỒNG LỜI) đồng thời ngay khi 2 bài hát đang chồng nhau!
-    if (line2 || found2) {
-      els.liveTrack2.hidden = false;
-      els.liveTrack1Tag.hidden = false;
-      els.liveTrack1Tag.textContent = line1?.source ? `LỚP 1 · ${line1.source}` : "LỚP 1";
-      els.liveTrack2Tag.textContent = line2?.source ? `CHỒNG LỜI · ${line2.source}` : "CHỒNG LỜI · LỚP 2";
-      els.liveWord2.textContent = found2 ? found2.text : (line2?.words[0]?.text || "—");
-      renderActiveLine(els.liveLine2, line2, found2 ? found2.id : null);
-    } else {
-      els.liveTrack2.hidden = true;
-      els.liveTrack1Tag.hidden = true;
+    const hasT2 = Boolean(line2 || found2);
+    const displayWord2 = t2.word ? t2.word.text : "—";
+    const renderKey2 = hasT2
+      ? `on:${line2 ? line2.line : "none"}:${t2.word ? t2.word.id : "none"}:${line1?.source || ""}:${line2?.source || ""}`
+      : "off";
+    if (renderKey2 !== state.lastRenderKey2) {
+      state.lastRenderKey2 = renderKey2;
+      if (hasT2) {
+        els.liveTrack2.hidden = false;
+        els.liveTrack1Tag.hidden = false;
+        els.liveTrack1Tag.textContent = line1?.source ? `LỚP 1 · ${line1.source}` : "LỚP 1";
+        els.liveTrack2Tag.textContent = line2?.source ? `CHỒNG LỜI · ${line2.source}` : "CHỒNG LỜI · LỚP 2";
+        els.liveWord2.textContent = displayWord2;
+        renderActiveLine(els.liveLine2, line2, t2.word ? t2.word.id : null);
+      } else {
+        els.liveTrack2.hidden = true;
+        els.liveTrack1Tag.hidden = true;
+      }
     }
 
     if (!els.audio.paused) requestAnimationFrame(syncPlayhead);

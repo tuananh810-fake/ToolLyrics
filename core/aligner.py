@@ -570,10 +570,13 @@ def calibrate_singing_timestamps(
             item["source"] = str(w["source"])
         calibrated.append(item)
 
-    # Chống chồng lấn ĐỘC LẬP theo từng lớp giọng (track 1 và track 2 không đẩy nhau khi hát chồng!)
+    # Chống chồng lấn & nối đuôi ngân nguyên âm CTC ĐỘC LẬP theo từng lớp giọng
+    # (CTC chỉ phát đỉnh ký tự ~70-130ms nên thường để hở 80-150ms giữa các âm tiết liền kề trong câu)
     by_track: Dict[int, List[Dict[str, Any]]] = {}
     for w in calibrated:
         by_track.setdefault(int(w.get("track", 1)), []).append(w)
+
+    sustain_thresh = max(noise_floor * 1.8, p95 * 0.04) if len(rms) > 5 else 0.0
 
     for tr_words in by_track.values():
         for i in range(len(tr_words) - 1):
@@ -586,8 +589,37 @@ def calibrate_singing_timestamps(
                     cur["end"] = round(max(cur["start"] + 0.04, mid), 3)
                     nxt["start"] = round(min(duration - 0.04, cur["end"] + 0.01), 3)
                     nxt["end"] = round(min(duration, max(nxt["start"] + 0.04, nxt["end"])), 3)
-            elif nxt["end"] <= nxt["start"]:
-                nxt["end"] = round(min(duration, nxt["start"] + 0.04), 3)
+            else:
+                gap = nxt["start"] - cur["end"]
+                same_line = cur["line"] == nxt["line"]
+                # Nối phần ngân âm tiết CTC trong cùng 1 câu để tránh khoảng hở nhấp nháy & từ quá ngắn ở đoạn nhanh
+                if same_line and 0.015 < gap <= 0.35:
+                    max_end = round(nxt["start"] - 0.015, 3)
+                    new_end = cur["end"]
+                    if gap <= 0.22:
+                        new_end = max_end
+                    elif len(rms) > 5:
+                        i_start = max(0, min(len(rms) - 1, int(cur["end"] / hop_sec)))
+                        i_limit = max(i_start, min(len(rms), int(max_end / hop_sec) + 1))
+                        silent_run = 0
+                        last_active = i_start
+                        for k in range(i_start, i_limit):
+                            if rms[k] >= sustain_thresh:
+                                last_active = k
+                                silent_run = 0
+                            else:
+                                silent_run += 1
+                                if silent_run >= 3:
+                                    break
+                        new_end = min(max_end, (last_active + 1) * hop_sec)
+                    if new_end > cur["end"]:
+                        cur["end"] = round(new_end, 3)
+                        if len(rms_norm) > 5:
+                            i0 = max(0, min(len(rms_norm) - 1, int(cur["start"] / hop_sec)))
+                            i1 = max(i0 + 1, min(len(rms_norm), int(cur["end"] / hop_sec) + 1))
+                            cur["vocal_rms"] = round(float(np.mean(rms_norm[i0:i1])), 3)
+                if nxt["end"] <= nxt["start"]:
+                    nxt["end"] = round(min(duration, nxt["start"] + 0.04), 3)
         if tr_words and tr_words[-1]["end"] <= tr_words[-1]["start"]:
             tr_words[-1]["end"] = round(min(duration, tr_words[-1]["start"] + 0.04), 3)
 
