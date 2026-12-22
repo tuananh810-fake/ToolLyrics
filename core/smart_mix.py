@@ -228,6 +228,216 @@ def _sw_match_user_ref(
     }
 
 
+def _best_line_anchor_in_gap(
+    gap_p: List[str],
+    line_p: List[str],
+) -> Optional[Tuple[float, int, int, List[int]]]:
+    """
+    Tìm vị trí khớp cục bộ tốt nhất của 1 câu lời chuẩn (line_p) bên trong đoạn ASR (gap_p)
+    theo thứ tự đơn điệu, chịu được từ bị Whisper nghe sai chen giữa.
+    Trả về (score, asr_start, asr_end, matched_offsets) hoặc None.
+    """
+    n, m = len(gap_p), len(line_p)
+    if n < 2 or m < 2:
+        return None
+
+    # Khớp chuỗi con chung có trọng số ngữ âm trong cửa sổ trượt gọn quanh độ dài câu
+    win = min(n, max(m + 4, int(m * 1.5)))
+    best: Optional[Tuple[float, int, int, List[int]]] = None
+
+    # Precompute danh sách vị trí khớp tiềm năng để bỏ qua cực nhanh các câu không liên quan
+    line_set = set(line_p)
+    rough_hits = sum(1 for ap in gap_p if ap in line_set)
+    if rough_hits < 2:
+        return None
+
+    for s0 in range(0, max(1, n - 1)):
+        s1 = min(n, s0 + win)
+        sub = gap_p[s0:s1]
+        # DP LCS có trọng số (exact=1.0, fuzzy>=0.72=0.65)
+        sn = len(sub)
+        dp = [[0.0] * (m + 1) for _ in range(sn + 1)]
+        bt = [[0] * (m + 1) for _ in range(sn + 1)]
+        for i in range(1, sn + 1):
+            ap = sub[i - 1]
+            dp_prev = dp[i - 1]
+            dp_cur = dp[i]
+            bt_cur = bt[i]
+            for j in range(1, m + 1):
+                rp = line_p[j - 1]
+                w_sim = 1.0 if ap == rp else (
+                    0.65 if difflib.SequenceMatcher(None, ap, rp).ratio() >= 0.72 else 0.0
+                )
+                v_diag = dp_prev[j - 1] + w_sim
+                v_up = dp_prev[j]
+                v_left = dp_cur[j - 1]
+                if w_sim > 0.0 and v_diag >= v_up and v_diag >= v_left:
+                    dp_cur[j] = v_diag
+                    bt_cur[j] = 1
+                elif v_up >= v_left:
+                    dp_cur[j] = v_up
+                    bt_cur[j] = 2
+                else:
+                    dp_cur[j] = v_left
+                    bt_cur[j] = 3
+
+        sc = dp[sn][m]
+        if best is not None and sc <= best[0]:
+            continue
+        min_need = 1.9 if m <= 3 else 2.6
+        if sc < min_need or (sc / float(m)) < (0.62 if m <= 3 else 0.34):
+            continue
+
+        # Truy ngược lấy đúng biên [first_hit, last_hit + 1]
+        ii, jj = sn, m
+        hits_idx: List[int] = []
+        while ii > 0 and jj > 0:
+            b = bt[ii][jj]
+            if b == 1:
+                hits_idx.append(s0 + ii - 1)
+                ii -= 1
+                jj -= 1
+            elif b == 2:
+                ii -= 1
+            else:
+                jj -= 1
+        if len(hits_idx) < 2:
+            continue
+        hits_idx.reverse()
+        # Không cho 2 từ khớp trong cùng 1 câu trải rộng quá xa (> max(m + 5, 14) từ ASR)
+        if (hits_idx[-1] - hits_idx[0] + 1) > max(m + 5, 14):
+            continue
+        best = (sc, hits_idx[0], hits_idx[-1] + 1, hits_idx)
+
+    return best
+
+
+def _rescue_gap_with_user_ref(
+    gap_tokens: List[str],
+    gap_duration: float,
+    ref_lines: List[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Tầng 2 (Multi-Anchor Gap Rescue): Khi Whisper nghe sai vài câu giữa đoạn hát reverb/mashup
+    làm Smith-Waterman chặt bị gãy, ta tìm chuỗi các câu neo (anchor lines) theo đúng thứ tự
+    tăng dần trong kho lời chuẩn người dùng dán rồi bắc cầu lấy nguyên đoạn lời chuẩn sạch,
+    loại bỏ tình trạng rơi về Whisper 'đoán từ' khi lời chuẩn đã có sẵn!
+    """
+    if len(gap_tokens) < 4 or not ref_lines:
+        return None
+
+    gap_p = [_phonetic_skeleton(w) for w in gap_tokens]
+    anchors: List[Dict[str, Any]] = []
+    for li, ln in enumerate(ref_lines):
+        toks = ln.split()
+        if len(toks) < 2:
+            continue
+        lp = [_phonetic_skeleton(w) for w in toks]
+        hit = _best_line_anchor_in_gap(gap_p, lp)
+        if hit:
+            sc, a0, a1, offs = hit
+            anchors.append({
+                "line_idx": li,
+                "score": sc,
+                "ratio": sc / float(len(lp)),
+                "asr_start": a0,
+                "asr_end": a1,
+                "mid": 0.5 * (a0 + a1),
+                "offsets": offs,
+            })
+
+    if not anchors:
+        return None
+
+    # Tìm chuỗi câu neo đơn điệu (line_idx tăng dần & asr_mid tăng dần) có tổng điểm cao nhất
+    max_line_span = max(10, int(max(1.0, gap_duration) / 2.0) + 4)
+    k = len(anchors)
+    best_chain_choice: Optional[Dict[str, Any]] = None
+
+    # DP chọn chuỗi neo kết thúc tại mỗi anchor (k nhỏ ~ vài chục nên cực nhanh)
+    dp_val = [a["score"] for a in anchors]
+    dp_prev = [-1] * k
+    dp_cnt = [1] * k
+    dp_first_li = [a["line_idx"] for a in anchors]
+
+    for i in range(k):
+        ai = anchors[i]
+        for p in range(i):
+            ap = anchors[p]
+            if ap["line_idx"] >= ai["line_idx"]:
+                continue
+            if (ai["line_idx"] - dp_first_li[p]) > max_line_span:
+                continue
+            # Cho phép chồng nhẹ <= 1 từ ở mép câu ASR nhưng thứ tự chung phải tăng dần
+            if ai["asr_start"] < ap["asr_end"] - 1 or ai["mid"] <= ap["mid"]:
+                continue
+            skipped = ai["line_idx"] - ap["line_idx"] - 1
+            if skipped > 5:
+                continue
+            cand = dp_val[p] + ai["score"] - 0.35 * skipped
+            if cand > dp_val[i]:
+                dp_val[i] = cand
+                dp_prev[i] = p
+                dp_cnt[i] = dp_cnt[p] + 1
+                dp_first_li[i] = dp_first_li[p]
+
+    for end_i in range(k):
+        chain: List[Dict[str, Any]] = []
+        cur = end_i
+        while cur != -1:
+            chain.append(anchors[cur])
+            cur = dp_prev[cur]
+        chain.reverse()
+
+        li_first = chain[0]["line_idx"]
+        li_last = chain[-1]["line_idx"]
+        spanned_lines = li_last - li_first + 1
+        total_hits = sum(c["score"] for c in chain)
+        net_score = dp_val[end_i]
+
+        # Ngưỡng chống ghép nhầm trên đoạn thực sự KHÔNG có trong lời (VD drop DJ tiếng Anh):
+        #  - Chuỗi >= 2 câu neo: tổng >= 5.5 từ khớp, điểm ròng >= 4.5, TB >= 1.0 từ khớp / câu phủ
+        #  - 1 câu neo đơn lẻ: chỉ nhận nếu đoạn gap ngắn và khớp >= 3.0 từ (>= 60% câu chuẩn)
+        if len(chain) >= 2:
+            if total_hits < 5.5 or net_score < 4.5 or (total_hits / float(spanned_lines)) < 0.95:
+                continue
+        else:
+            c0 = chain[0]
+            if c0["score"] < 3.0 or c0["ratio"] < 0.60:
+                continue
+
+        excerpt = list(ref_lines[li_first : li_last + 1])
+        verse_words = sum(len(ln.split()) for ln in excerpt)
+        # Kiểm tra tốc độ hát hợp lý để không nhét 100 từ vào khoảng trống 5 giây
+        if gap_duration >= 1.5:
+            wps = verse_words / float(gap_duration)
+            if wps < 0.35 or wps > 6.8:
+                continue
+
+        a_start = chain[0]["asr_start"]
+        a_end = chain[-1]["asr_end"]
+        # Nếu gần sát 2 mép gap (chỉ lệch <= 3 từ), mở rộng ôm trọn cả gap để không rơi rác ASR ở đầu/đuôi
+        if a_start <= 3:
+            a_start = 0
+        if len(gap_tokens) - a_end <= 3:
+            a_end = len(gap_tokens)
+
+        matched_offs = sorted({off for c in chain for off in c["offsets"]})
+        if best_chain_choice is None or net_score > best_chain_choice["score"]:
+            best_chain_choice = {
+                "asr_start": a_start,
+                "asr_end": a_end,
+                "score": round(net_score, 2),
+                "avg_score": round(total_hits / float(max(1, a_end - a_start)), 3),
+                "match_ratio": round(total_hits / float(max(1, verse_words)), 3),
+                "matched_offsets": matched_offs,
+                "excerpt_lines": excerpt,
+                "anchor_count": len(chain),
+            }
+
+    return best_chain_choice
+
+
 def extract_sung_mix_blocks(
     asr_segments: List[Dict[str, Any]],
     user_lyrics_text: str,
@@ -306,6 +516,58 @@ def extract_sung_mix_blocks(
         new_unr: List[Tuple[int, int]] = []
         for idx, (u0, u1) in enumerate(unrepaired):
             if idx != best_choice["range_idx"]:
+                new_unr.append((u0, u1))
+            else:
+                if a0 - u0 >= 4:
+                    new_unr.append((u0, a0))
+                if u1 - a1 >= 4:
+                    new_unr.append((a1, u1))
+        unrepaired = new_unr
+
+    # TẦNG 2 (Multi-Anchor Gap Rescue): Với các khoảng trống còn sót chưa khớp ở Tầng 1
+    # (thường do Whisper nghe lệch 1–2 câu giữa đoạn reverb/mashup làm Smith-Waterman chặt bị gãy),
+    # bắc cầu qua các câu neo để khôi phục 100% lời chuẩn người dùng đã cung cấp thay vì để AI đoán từ!
+    rescued_blocks = 0
+    for _ in range(15):
+        best_rescue = None
+        for r_idx, (lo, hi) in enumerate(unrepaired):
+            if hi - lo < 4:
+                continue
+            sub_toks = flat_texts[lo:hi]
+            gap_dur = max(0.2, float(flat_words[hi - 1]["end"]) - float(flat_words[lo]["start"]))
+            for tr in ref_pool:
+                m = _rescue_gap_with_user_ref(sub_toks, gap_dur, tr["lines"])
+                if not m:
+                    continue
+                if best_rescue is None or m["score"] > best_rescue["score"]:
+                    best_rescue = {
+                        **m,
+                        "range_idx": r_idx,
+                        "abs_start": lo + m["asr_start"],
+                        "abs_end": lo + m["asr_end"],
+                        "abs_matched": {lo + off for off in m.get("matched_offsets", [])},
+                        "track_label": tr["title"],
+                    }
+        if not best_rescue:
+            break
+
+        lo_b, hi_b = unrepaired[best_rescue["range_idx"]]
+        a0, a1 = best_rescue["abs_start"], best_rescue["abs_end"]
+        s_first = word_seg_idx[a0]
+        if seg_bounds[s_first][0] >= lo_b and (a0 - seg_bounds[s_first][0]) <= 2:
+            a0 = seg_bounds[s_first][0]
+        s_last = word_seg_idx[a1 - 1]
+        if seg_bounds[s_last][1] <= hi_b and (seg_bounds[s_last][1] - a1) <= 2:
+            a1 = seg_bounds[s_last][1]
+
+        replacements.append((
+            a0, a1, best_rescue["excerpt_lines"], best_rescue["track_label"],
+            float(best_rescue["avg_score"]), best_rescue["abs_matched"],
+        ))
+        rescued_blocks += 1
+        new_unr = []
+        for idx, (u0, u1) in enumerate(unrepaired):
+            if idx != best_rescue["range_idx"]:
                 new_unr.append((u0, u1))
             else:
                 if a0 - u0 >= 4:
@@ -429,6 +691,7 @@ def extract_sung_mix_blocks(
     total_out_words = sum(len(ln.split()) for b in blocks for ln in b["lines"])
     log_cb(
         f"Smart Remix/Mashup: đã trích {len(replacements)} đoạn chính"
+        + (f" (gồm {rescued_blocks} đoạn phục hồi theo câu neo)" if rescued_blocks else "")
         + (f" + {overlap_blocks_count} đoạn chồng lời lớp 2" if overlap_blocks_count else "")
         + f" ({coverage * 100:.0f}% bản hát, {total_out_words} từ)."
     )
